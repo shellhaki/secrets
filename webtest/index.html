@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>P2P Stream Test</title>
+</head>
+<body>
+
+    <h1>P2P Stream Test</h1>
+
+    <div id="setup">
+        <h3>Start</h3>
+        <button id="btn-create">Create Room Pass</button>
+        <p>OR</p>
+        <input type="text" id="input-pass" placeholder="Enter Room Pass">
+        <button id="btn-join">Join Room</button>
+    </div>
+
+    <div id="creator-view" style="display: none;">
+        <h3>Receiver Mode</h3>
+        <p>Pass Code: <strong id="display-pass"></strong></p>
+        <p id="creator-status">Waiting for peer...</p>
+        <button id="btn-done" style="display: none;">Done</button>
+    </div>
+
+    <div id="joiner-view" style="display: none;">
+        <h3>Sender Mode</h3>
+        <p>Select File (Max 50MB):</p>
+        <input type="file" id="file-input">
+        <p id="joiner-status">Connected</p>
+    </div>
+
+    <script>
+        const wsProtocol = window.location.protocol === "https:" ? "wss" : "ws";
+        const wsHost = window.location.host || "localhost:8080";
+        let ws = new WebSocket(`${wsProtocol}://${wsHost}/ws`);
+        let peerConnection;
+        let pendingIceCandidates = [];
+        let currentPass = "";
+        let role = ""; 
+
+        const configuration = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+
+        function sendMessage(message) {
+            let encoded = JSON.stringify(message);
+
+            if (ws.readyState === WebSocket.OPEN) {
+                ws.send(encoded);
+                return;
+            }
+
+            if (ws.readyState === WebSocket.CONNECTING) {
+                ws.addEventListener('open', () => ws.send(encoded), { once: true });
+                return;
+            }
+
+            let statusElement = role === "creator"
+                ? document.getElementById('creator-status')
+                : document.getElementById('joiner-status');
+            statusElement.innerText = "Signaling server disconnected. Refresh and try again.";
+        }
+
+        async function addPendingIceCandidates() {
+            while (pendingIceCandidates.length > 0) {
+                await peerConnection.addIceCandidate(pendingIceCandidates.shift());
+            }
+        }
+
+        document.getElementById('btn-create').onclick = () => {
+            role = "creator";
+            currentPass = Math.random().toString(36).substring(2, 8);
+            
+            document.getElementById('setup').style.display = 'none';
+            document.getElementById('creator-view').style.display = 'block';
+            document.getElementById('display-pass').innerText = currentPass;
+
+            sendMessage({ action: "create", pass: currentPass });
+        };
+
+        document.getElementById('btn-join').onclick = () => {
+            role = "joiner";
+            currentPass = document.getElementById('input-pass').value.trim();
+            if (!currentPass) return;
+
+            document.getElementById('setup').style.display = 'none';
+            document.getElementById('joiner-view').style.display = 'block';
+
+            sendMessage({ action: "join", pass: currentPass });
+            setupWebRTC();
+        };
+
+        ws.onmessage = async (event) => {
+            let msg = JSON.parse(event.data);
+
+            if (msg.action === "peer_joined" && role === "creator") {
+                document.getElementById('creator-status').innerText = "Peer joined. Connecting tunnel...";
+                setupWebRTC();
+                let offer = await peerConnection.createOffer();
+                await peerConnection.setLocalDescription(offer);
+                sendMessage({ action: "signal", pass: currentPass, payload: JSON.stringify({ sdp: offer }) });
+            }
+
+            if (msg.action === "signal") {
+                let payload = JSON.parse(msg.payload);
+                if (payload.sdp) {
+                    await peerConnection.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+                    await addPendingIceCandidates();
+
+                    if (role === "joiner") {
+                        let answer = await peerConnection.createAnswer();
+                        await peerConnection.setLocalDescription(answer);
+                        sendMessage({ action: "signal", pass: currentPass, payload: JSON.stringify({ sdp: answer }) });
+                    }
+                } else if (payload.ice) {
+                    let candidate = new RTCIceCandidate(payload.ice);
+
+                    if (peerConnection.remoteDescription) {
+                        await peerConnection.addIceCandidate(candidate);
+                    } else {
+                        pendingIceCandidates.push(candidate);
+                    }
+                }
+            }
+
+            if (msg.action === "done") {
+                window.location.reload();
+            }
+        };
+
+        function setupWebRTC() {
+            peerConnection = new RTCPeerConnection(configuration);
+
+            peerConnection.onicecandidate = (e) => {
+                if (e.candidate) {
+                    sendMessage({ action: "signal", pass: currentPass, payload: JSON.stringify({ ice: e.candidate }) });
+                }
+            };
+
+            if (role === "creator") {
+                peerConnection.ondatachannel = (event) => {
+                    let receiveBuffer = [];
+                    let receivedSize = 0;
+                    let channel = event.channel;
+
+                    channel.onmessage = (e) => {
+                        receivedSize += e.data.byteLength;
+                        if (receivedSize > 50 * 1024 * 1024) {
+                            peerConnection.close();
+                            return;
+                        }
+                        receiveBuffer.push(e.data);
+                        document.getElementById('creator-status').innerText = `Receiving: ${(receivedSize / 1024 / 1024).toFixed(2)} MB`;
+                    };
+
+                    document.getElementById('btn-done').style.display = 'block';
+                    document.getElementById('btn-done').onclick = () => {
+                        let receivedBlob = new Blob(receiveBuffer);
+                        let downloadLink = document.createElement('a');
+                        downloadLink.href = URL.createObjectURL(receivedBlob);
+                        downloadLink.download = "secret-file";
+                        downloadLink.click();
+                        sendMessage({ action: "done", pass: currentPass });
+                    };
+                };
+            } else {
+                let dataChannel = peerConnection.createDataChannel("fileStream");
+
+                document.getElementById('file-input').disabled = true;
+                document.getElementById('joiner-status').innerText = "Establishing direct tunnel...";
+
+                dataChannel.onopen = () => {
+                    document.getElementById('file-input').disabled = false;
+                    document.getElementById('joiner-status').innerText = "Tunnel Open! Ready to stream file.";
+                };
+
+                document.getElementById('file-input').onchange = (e) => {
+                    let file = e.target.files[0];
+                    if (!file) return;
+
+                    if (file.size > 50 * 1024 * 1024) {
+                        alert("File exceeds 50MB limit");
+                        return;
+                    }
+
+                    document.getElementById('joiner-status').innerText = "Streaming chunks...";
+
+                    let chunkSize = 16384;
+                    let fileReader = new FileReader();
+                    let offset = 0;
+
+                    fileReader.onload = (event) => {
+                        if (dataChannel.bufferedAmount > 16 * 1024 * 1024) {
+                            setTimeout(() => { fileReader.onload(event); }, 100);
+                            return;
+                        }
+
+                        dataChannel.send(event.target.result);
+                        offset += event.target.result.byteLength;
+
+                        if (offset < file.size) {
+                            readNextChunk();
+                        } else {
+                            document.getElementById('joiner-status').innerText = "Finished streaming! Wait for peer to hit Done.";
+                        }
+                    };
+
+                    function readNextChunk() {
+                        let slice = file.slice(offset, offset + chunkSize);
+                        fileReader.readAsArrayBuffer(slice);
+                    }
+
+                    readNextChunk();
+                };
+            }
+        }
+    </script>
+</body>
+</html>
